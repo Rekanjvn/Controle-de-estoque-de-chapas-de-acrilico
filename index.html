@@ -1185,43 +1185,111 @@
             if (!monthYear) return showToast('Selecione um mês para o relatório', 'warning');
 
             const [year, month] = monthYear.split('-');
-            const startDate = `${year}-${month}-01`;
             const monthName = new Date(year, month - 1).toLocaleDateString('pt-BR', { month: 'long', year: 'numeric' });
 
             try {
-                const stmt = db.prepare(`SELECT m.data_movimentacao, m.tipo, c.largura || 'x' || c.altura || 'x' || c.espessura || 'mm - ' || c.cor as chapa, m.quantidade, m.observacoes FROM movimentacoes m JOIN chapas c ON m.chapa_id = c.id WHERE strftime('%Y-%m', m.data_movimentacao) = ? ORDER BY m.data_movimentacao DESC`);
-                stmt.bind([monthYear]);
-                
-                const movements = [];
-                while (stmt.step()) movements.push(stmt.get());
-                stmt.free();
-                
-                const totalEntries = movements.filter(m => m[1] === 'entrada').reduce((sum, m) => sum + m[3], 0);
-                const totalExits = movements.filter(m => m[1] === 'saida').reduce((sum, m) => sum + m[3], 0);
+                // 1. Resumo Geral
+                const initialStockStmt = db.prepare(`SELECT IFNULL(SUM(CASE WHEN tipo = 'entrada' THEN quantidade ELSE -quantidade END), 0) FROM movimentacoes WHERE strftime('%Y-%m', data_movimentacao) < ?`);
+                initialStockStmt.bind([monthYear]);
+                const initialStock = initialStockStmt.step() ? initialStockStmt.get()[0] : 0;
+                initialStockStmt.free();
 
+                const monthMovementsStmt = db.prepare(`SELECT tipo, quantidade FROM movimentacoes WHERE strftime('%Y-%m', data_movimentacao) = ?`);
+                monthMovementsStmt.bind([monthYear]);
+                let totalEntries = 0;
+                let totalExits = 0;
+                while(monthMovementsStmt.step()){
+                    const row = monthMovementsStmt.get();
+                    if(row[0] === 'entrada') totalEntries += row[1];
+                    else totalExits += row[1];
+                }
+                monthMovementsStmt.free();
+                const netMovement = totalEntries - totalExits;
+                const finalStock = initialStock + netMovement;
+
+                // 2. Resumo por Chapa
+                const summaryBySheetStmt = db.prepare(`
+                    SELECT
+                        c.largura || 'x' || c.altura || 'x' || c.espessura || 'mm - ' || c.cor as chapa,
+                        (SELECT IFNULL(SUM(CASE WHEN tipo = 'entrada' THEN quantidade ELSE -quantidade END), 0) FROM movimentacoes WHERE chapa_id = c.id AND strftime('%Y-%m', data_movimentacao) < :monthYear) as initial_stock,
+                        IFNULL(SUM(CASE WHEN m.tipo = 'entrada' THEN m.quantidade ELSE 0 END), 0) as entries,
+                        IFNULL(SUM(CASE WHEN m.tipo = 'saida' THEN m.quantidade ELSE 0 END), 0) as exits
+                    FROM chapas c
+                    JOIN movimentacoes m ON c.id = m.chapa_id
+                    WHERE strftime('%Y-%m', m.data_movimentacao) = :monthYear
+                    GROUP BY c.id
+                    ORDER BY chapa
+                `);
+                summaryBySheetStmt.bind({':monthYear': monthYear});
+                const sheetSummaries = [];
+                while(summaryBySheetStmt.step()){
+                    sheetSummaries.push(summaryBySheetStmt.getAsObject());
+                }
+                summaryBySheetStmt.free();
+
+
+                // 3. Movimentações Detalhadas
+                const detailedMovementsStmt = db.prepare(`
+                    SELECT m.data_movimentacao, m.tipo, c.largura || 'x' || c.altura || 'x' || c.espessura || 'mm - ' || c.cor as chapa, m.quantidade, m.observacoes 
+                    FROM movimentacoes m 
+                    JOIN chapas c ON m.chapa_id = c.id 
+                    WHERE strftime('%Y-%m', m.data_movimentacao) = ? 
+                    ORDER BY m.data_movimentacao ASC
+                `);
+                detailedMovementsStmt.bind([monthYear]);
+                const detailedMovements = [];
+                while (detailedMovementsStmt.step()) detailedMovements.push(detailedMovementsStmt.get());
+                detailedMovementsStmt.free();
+
+                // Geração do PDF
                 const doc = new jsPDF();
                 doc.setFontSize(18);
-                doc.text(`Relatório de Movimentações - ${monthName.charAt(0).toUpperCase() + monthName.slice(1)}`, 14, 22);
-                doc.setFontSize(11);
-                doc.setTextColor(100);
-                doc.text(`Total de Entradas: ${totalEntries} unidades`, 14, 32);
-                doc.text(`Total de Saídas: ${totalExits} unidades`, 14, 38);
+                doc.text(`Relatório de Estoque - ${monthName.charAt(0).toUpperCase() + monthName.slice(1)}`, 14, 22);
                 
-                const bodyData = movements.map(m => [
-                    new Date(m[0]).toLocaleDateString('pt-BR'),
-                    m[1].toUpperCase(),
-                    m[2],
-                    m[3],
-                    m[4] || '-'
-                ]);
-
                 doc.autoTable({
-                    head: [['Data', 'Tipo', 'Chapa', 'Quantidade', 'Observações']],
-                    body: bodyData,
-                    startY: 45,
-                    headStyles: { fillColor: [99, 102, 241] }, // --primary-color
-                    styles: { cellPadding: 3, fontSize: 9 },
+                    body: [
+                        ['Estoque Inicial (início do mês):', `${initialStock} unidades`],
+                        ['Total de Entradas (no mês):', `+${totalEntries} unidades`],
+                        ['Total de Saídas (no mês):', `-${totalExits} unidades`],
+                        ['Saldo do Mês:', `${netMovement >= 0 ? '+' : ''}${netMovement} unidades`],
+                        ['Estoque Final (fim do mês):', `${finalStock} unidades`]
+                    ],
+                    startY: 30, theme: 'plain', styles: { fontSize: 10, cellPadding: 1.5 },
+                    columnStyles: { 0: { fontStyle: 'bold' } }
                 });
+                
+                let lastY = doc.lastAutoTable.finalY;
+
+                if (sheetSummaries.length > 0) {
+                    doc.setFontSize(12);
+                    doc.text("Resumo por Chapa", 14, lastY + 10);
+                    doc.autoTable({
+                        head: [['Chapa', 'Est. Inicial', 'Entradas', 'Saídas', 'Est. Final']],
+                        body: sheetSummaries.map(s => [
+                            s.chapa,
+                            s.initial_stock,
+                            `+${s.entries}`,
+                            `-${s.exits}`,
+                            s.initial_stock + s.entries - s.exits
+                        ]),
+                        startY: lastY + 12,
+                        headStyles: { fillColor: [99, 102, 241] },
+                        styles: { cellPadding: 3, fontSize: 9 },
+                    });
+                    lastY = doc.lastAutoTable.finalY;
+                }
+
+                if (detailedMovements.length > 0) {
+                    doc.setFontSize(12);
+                    doc.text("Movimentações Detalhadas", 14, lastY + 10);
+                    doc.autoTable({
+                        head: [['Data', 'Tipo', 'Chapa', 'Quantidade', 'Observações']],
+                        body: detailedMovements.map(m => [new Date(m[0]).toLocaleDateString('pt-BR'), m[1].toUpperCase(), m[2], m[3], m[4] || '-']),
+                        startY: lastY + 12,
+                        headStyles: { fillColor: [99, 102, 241] },
+                        styles: { cellPadding: 3, fontSize: 9 },
+                    });
+                }
 
                 doc.save(`relatorio_estoque_${year}_${month}.pdf`);
                 showToast('Relatório PDF gerado com sucesso!', 'success');
